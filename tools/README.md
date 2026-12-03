@@ -176,12 +176,13 @@ The tool still reads each Enterprise module manifest with `ast.literal_eval`
 and reports the manifest license as useful metadata, but license is no longer
 used to decide whether a module is Enterprise. Community membership decides.
 
-If `--current-src` points to the current private/internal source repository,
-the report also contains an `import_plan` with actions:
+If `--current-src` points to a checkout of the private Enterprise Git repo, the
+report also contains an `import_plan` with actions. The plan compares with what
+that checkout's `HEAD` stores, so `--current-src` must be inside a Git worktree:
 
 - `add`: Enterprise modules not present in the current Enterprise source;
-- `update`: Enterprise modules present in both places but with different tree
-  hashes;
+- `update`: Enterprise modules present in both places whose files differ from
+  what `HEAD` stores: a path, a mode or the exact bytes;
 - `remove`: current Enterprise source modules absent from the current Enterprise
   set;
 - `unchanged`: Enterprise modules already identical in the current Enterprise
@@ -208,6 +209,79 @@ Apply mode creates:
 The per-module rule applies to additions, updates, removals, and any future
 module-level import action. The Enterprise mirror tree is kept as source only:
 no import-report directory is committed inside it.
+
+The plan compares each Enterprise module of the bundle with what the mirror's
+`HEAD` stores at the module's path, as Git tree entries: each file's path, its
+mode (`100755` when the file's owner may execute it, else `100644`) and the
+blob id of its exact bytes, hashed with `git hash-object --no-filters`. The
+files on disk, the index and the operator's Git settings play no part, so a
+module is an update exactly when one of its tree entries differs, a CRLF line
+ending or an execute bit included. The plan reads every file of a bundle module
+except bytecode and tool caches. A symbolic link in an Enterprise module of an extracted
+download stops the import, the dry run included, with every such link named:
+Git would store it as a link, not as its content, and Odoo's bundles hold
+none. A TAR or ZIP bundle with link members is refused when it is extracted,
+with each one named.
+
+Apply mode stores the bundle's exact bytes through Git's plumbing, all or
+nothing:
+
+1. Before it writes anything, it stops on a submodule or a link at `addons`,
+   `odoo` or `odoo/addons`, and on one that stands for a module inside `addons`
+   or `odoo/addons`, since the plan cannot read modules through it; on a
+   submodule at or inside a planned module's path; and on a `README.md` that
+   Git holds as a link, a submodule or a folder, when the import records the
+   bundle's identity in it. A link at the path of a module the import writes
+   at the top level is replaced by the module's folder.
+2. It writes the planned modules' blobs, stopping if a bundle file changed
+   since the plan read it, then builds each module's commit in a temporary
+   index (`git update-index --index-info`, `git write-tree`,
+   `git commit-tree`): additions, updates, removals, then the README identity
+   commit. The commits carry the operator's Git identity and are not signed,
+   since `git commit-tree` signs none. Every planned action gets its commit, so
+   the report's `apply_result.commits` matches the plan one to one. So far
+   nothing the branch, the index or the worktree holds has changed.
+3. Before the branch moves, it checks that each module's tree at the last
+   commit equals the bundle's files and that no path outside the planned
+   modules and `README.md` changed. It stops, with nothing changed, on a file
+   the mirror's ignore rules hide where the import adds a path, since Git would
+   overwrite it; and when Git's own dry run of the worktree update
+   (`git read-tree -m -u -n`) refuses, for example over a local change that an
+   assume-unchanged flag hides.
+4. It moves the branch once, with `git update-ref` given the commit the plan
+   read, so a branch that moved during the run is refused. The branch checked
+   out at that moment takes the import: do not switch branches while it runs.
+   From here on an interrupt waits until the import has ended.
+5. It brings the index and the worktree to the new commit with
+   `git read-tree -m -u`, then checks that the worktree holds every path the
+   import changed as the new commit does: a removed file gone, an added or
+   updated one there, as a file or a link, unless a sparse checkout keeps it
+   out. Git only warns when it cannot delete a file, so this check, not Git's
+   exit status, tells whether the step finished. If it did not (a full disk, a
+   folder Git may not write), the branch already holds the import. The import
+   then ends with an error that names the paths and the `git stash` command
+   that finishes it once the cause is solved, and so does the clean-worktree
+   check of the next run. Whatever differed from the import stays in that
+   stash.
+
+No hook runs during an import, nor does the operator's file-system monitor:
+every Git command the importer runs in the mirror sets
+`core.hooksPath=/dev/null` and turns `core.fsmonitor` off. It also turns
+`core.ignoreStat` off, so no file is marked assume-unchanged, and never splits
+its temporary indexes, which would leave their shared files in the
+repository; the mirror's own index keeps the operator's `core.splitIndex`. The
+clean-worktree check does not depend on the operator's
+`status.showUntrackedFiles`.
+
+The repository then holds the bundle's bytes, and Git writes the worktree
+under the operator's own checkout settings. When the mirror's own attributes
+or filters convert some of the imported files, such as `* text eol=lf` on a
+file with CRLF line endings, Git reads them as modified when it compares their
+content, and the next import would refuse to start. Apply mode then ends with a
+`WARNING:` line that names those files and the attributes line that stops the
+conversion, for the mirror's files alone. Under `core.autocrlf` alone no
+warning comes: Git does not convert a file whose stored bytes already hold CRLF
+line endings.
 
 When `--source-bundle` is used, apply mode also updates the Enterprise mirror
 README block delimited by:
