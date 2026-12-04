@@ -332,27 +332,28 @@ def addon_roots(source: Path) -> list[Path]:
     return roots
 
 
+def module_dirs(root: Path) -> list[Path]:
+    """The modules directly in an addon root, sorted: its folders that hold a manifest, the tools' caches left out."""
+    return sorted(child for child in root.iterdir() if child.name not in IGNORED_DIRS and is_module_dir(child))
+
+
 def collect_modules(source: Path) -> dict[str, ModuleInfo]:
     modules: dict[str, ModuleInfo] = {}
     duplicate_names: dict[str, list[Path]] = {}
 
     for root in addon_roots(source):
-        for child in sorted(root.iterdir()):
-            if not child.is_dir() or child.name in IGNORED_DIRS:
-                continue
-            if not is_module_dir(child):
-                continue
+        for child in module_dirs(root):
             digest = sha256_tree(child)
             if child.name in modules:
                 duplicate_names.setdefault(child.name, [modules[child.name].path]).append(child)
-                continue
-            modules[child.name] = ModuleInfo(
-                name=child.name,
-                path=child,
-                root=root,
-                digest=digest,
-                license=manifest_license(child),
-            )
+            else:
+                modules[child.name] = ModuleInfo(
+                    name=child.name,
+                    path=child,
+                    root=root,
+                    digest=digest,
+                    license=manifest_license(child),
+                )
 
     if duplicate_names:
         details = "\n".join(
