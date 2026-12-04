@@ -23,19 +23,26 @@ from __future__ import annotations
 
 import argparse
 import ast
+import glob
 import hashlib
 import json
 import os
+import posixpath
 import re
+import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import zipfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
@@ -50,6 +57,23 @@ PROPRIETARY_LICENSE_MARKERS = (
 )
 SOURCE_BLOCK_START = "<!-- odoo-enterprise-source:start -->"
 SOURCE_BLOCK_END = "<!-- odoo-enterprise-source:end -->"
+MANIFEST_NAMES = ("__manifest__.py", "__openerp__.py")
+# Where collect_modules looks for modules, in its order: odoo/addons, addons, the top level.
+ADDON_ROOTS = ("odoo/addons", "addons", "")
+ACTION_ORDER = ("add", "update", "remove")
+README = "README.md"
+LINK_MODE = "120000"
+GITLINK_MODE = "160000"
+# What Git checks out for each mode an import stores: a file, or a link.
+CHECKED_OUT_KINDS = {"100644": stat.S_ISREG, "100755": stat.S_ISREG, LINK_MODE: stat.S_ISLNK}
+# The reason of the import's one move of the branch, which HEAD's reflog keeps.
+MOVE_REASON = "odoo-enterprise-import: Enterprise modules imported"
+BEFORE_THE_MOVE = "--apply stopped with nothing changed"
+AFTER_THE_MOVE = "The import is complete, but Git could not check its files in the worktree"
+READING_HEAD = "The plan could not read what the mirror's HEAD stores"
+
+# A tree's entries: each path with its mode and its object id, as Git stores them.
+TreeEntries = dict[str, tuple[str, str]]
 
 
 @dataclass(frozen=True)
@@ -82,19 +106,7 @@ def sha256_file(path: Path) -> str:
 
 def sha256_tree(path: Path) -> str:
     digest = hashlib.sha256()
-    files: list[Path] = []
-    for item in path.rglob("*"):
-        if item.is_dir():
-            continue
-        rel = item.relative_to(path)
-        if any(part in IGNORED_DIRS for part in rel.parts):
-            continue
-        if item.suffix in IGNORED_SUFFIXES:
-            continue
-        files.append(item)
-
-    for item in sorted(files, key=lambda value: value.relative_to(path).as_posix()):
-        rel = item.relative_to(path).as_posix()
+    for rel, item in sorted(collect_module_files(path).items()):
         digest.update(rel.encode("utf-8"))
         digest.update(b"\0")
         digest.update(item.read_bytes())
@@ -241,9 +253,20 @@ def git_blob_sha256(path: Path, revision: str, rel_path: str) -> str | None:
     return hashlib.sha256(result.stdout).hexdigest()
 
 
+def git_command(path: Path, *args: str) -> list[str]:
+    """A git command line for the mirror, whatever the operator's settings on the index and on hooks.
+
+    Under their core.ignoreStat, Git would mark every file it writes into the index assume-unchanged. With
+    core.hooksPath=/dev/null it finds no hook, and with core.fsmonitor=false it asks no file-system monitor,
+    so none runs during an import.
+    """
+    settings = ("core.ignoreStat=false", "core.hooksPath=/dev/null", "core.fsmonitor=false")
+    return ["git", *(item for setting in settings for item in ("-c", setting)), "-C", str(path), *args]
+
+
 def run_git(path: Path, *args: str, capture: bool = False) -> str:
     result = subprocess.run(
-        ["git", "-C", str(path), *args],
+        git_command(path, *args),
         check=True,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
@@ -252,21 +275,52 @@ def run_git(path: Path, *args: str, capture: bool = False) -> str:
     return result.stdout.strip() if capture and result.stdout else ""
 
 
-def ensure_clean_git_worktree(path: Path) -> None:
-    try:
-        inside = run_git(path, "rev-parse", "--is-inside-work-tree", capture=True)
-    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
-        raise SystemExit(f"--apply requires --current-src to be inside a Git worktree: {path}") from exc
-    if inside != "true":
-        raise SystemExit(f"--apply requires --current-src to be inside a Git worktree: {path}")
+def git_output(
+    path: Path,
+    *args: str,
+    failure: str,
+    stdin: bytes | None = None,
+    env: dict[str, str] | None = None,
+) -> bytes:
+    """Run one git command of the plan or of the import and return its output.
 
-    status = run_git(path, "status", "--porcelain", capture=True)
+    A failure stops with `failure`, the command's name and Git's own words.
+    """
+    try:
+        result = subprocess.run(
+            git_command(path, *args),
+            input=stdin,
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(
+            f"{failure}: `git {args[0]}` failed:\n{exc.stderr.decode('utf-8', 'replace').strip()}"
+        ) from exc
+    return result.stdout
+
+
+def ensure_clean_git_worktree(path: Path) -> None:
+    # Untracked files shown whatever the operator's status.showUntrackedFiles says.
+    status = git_output(path, "status", "--porcelain", "--untracked-files=normal", failure=BEFORE_THE_MOVE)
     if status:
-        raise SystemExit(f"--apply requires a clean Enterprise Git worktree:\n{status}")
+        raise SystemExit(
+            f"--apply requires a clean Enterprise Git worktree:\n{status.decode('utf-8', 'replace')}"
+            f"If the last import stopped before it updated the worktree, `{stash_command(path)}` finishes it."
+        )
+
+
+def stash_command(path: Path) -> str:
+    """The command that brings the index and the worktree to HEAD from any mix of old, new and converted files.
+
+    The stash keeps whatever differed, an edit of the operator's included, so nothing is lost.
+    """
+    return f"git -C {shlex.quote(str(path))} stash push --include-untracked"
 
 
 def module_manifest_path(path: Path) -> Path | None:
-    for filename in ("__manifest__.py", "__openerp__.py"):
+    for filename in MANIFEST_NAMES:
         manifest_path = path / filename
         if manifest_path.is_file():
             return manifest_path
@@ -282,12 +336,21 @@ def manifest_license(path: Path) -> str | None:
     if manifest_path is None:
         return None
     try:
-        data = ast.literal_eval(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError, ValueError):
+        data = manifest_path.read_bytes()
+    except OSError:
         return None
-    if not isinstance(data, dict):
+    return license_in_manifest_bytes(data)
+
+
+def license_in_manifest_bytes(data: bytes) -> str | None:
+    """The license a manifest's bytes declare; None when they declare none or do not parse."""
+    try:
+        manifest = ast.literal_eval(data.decode("utf-8"))
+    except (SyntaxError, ValueError):
         return None
-    license_value = data.get("license")
+    if not isinstance(manifest, dict):
+        return None
+    license_value = manifest.get("license")
     if not isinstance(license_value, str):
         return None
     return license_value.strip() or None
@@ -332,27 +395,28 @@ def addon_roots(source: Path) -> list[Path]:
     return roots
 
 
+def module_dirs(root: Path) -> list[Path]:
+    """The modules directly in an addon root, sorted: its folders that hold a manifest, the tools' caches left out."""
+    return sorted(child for child in root.iterdir() if child.name not in IGNORED_DIRS and is_module_dir(child))
+
+
 def collect_modules(source: Path) -> dict[str, ModuleInfo]:
     modules: dict[str, ModuleInfo] = {}
     duplicate_names: dict[str, list[Path]] = {}
 
     for root in addon_roots(source):
-        for child in sorted(root.iterdir()):
-            if not child.is_dir() or child.name in IGNORED_DIRS:
-                continue
-            if not is_module_dir(child):
-                continue
+        for child in module_dirs(root):
             digest = sha256_tree(child)
             if child.name in modules:
                 duplicate_names.setdefault(child.name, [modules[child.name].path]).append(child)
-                continue
-            modules[child.name] = ModuleInfo(
-                name=child.name,
-                path=child,
-                root=root,
-                digest=digest,
-                license=manifest_license(child),
-            )
+            else:
+                modules[child.name] = ModuleInfo(
+                    name=child.name,
+                    path=child,
+                    root=root,
+                    digest=digest,
+                    license=manifest_license(child),
+                )
 
     if duplicate_names:
         details = "\n".join(
@@ -363,18 +427,272 @@ def collect_modules(source: Path) -> dict[str, ModuleInfo]:
     return modules
 
 
-def collect_module_files(path: Path) -> dict[str, Path]:
-    files: dict[str, Path] = {}
-    for item in path.rglob("*"):
-        if item.is_dir():
-            continue
-        rel = item.relative_to(path)
-        if any(part in IGNORED_DIRS for part in rel.parts):
-            continue
-        if item.suffix in IGNORED_SUFFIXES:
-            continue
-        files[rel.as_posix()] = item
-    return files
+def plan_skips(relative: Path) -> bool:
+    """The tool's own ignored names, which the plan never reads: bytecode, anything in a tool's cache."""
+    return any(part in IGNORED_DIRS for part in relative.parts) or relative.suffix in IGNORED_SUFFIXES
+
+
+def stop_on_an_unreadable_folder(exc: OSError) -> None:
+    """Stop the import: the plan would take the folder's files as gone from the bundle."""
+    raise SystemExit(f"The plan cannot read {exc.filename}: {exc.strerror}") from exc
+
+
+def module_entries(path: Path, on_error: Callable[[OSError], None] | None) -> list[tuple[str, Path]]:
+    """What the plan reads of a module: each entry under it with its relative path.
+
+    The tool's own ignored names are left out. A link to a directory is listed but not entered. A
+    link that leads to nothing, its target missing or a loop, stops the import, every such link of
+    the module named at once, since nothing can be read through it. A folder that cannot be read goes
+    to on_error, and is left out without one.
+    """
+    entries = [
+        (item.relative_to(path).as_posix(), item)
+        for folder, folders, files in os.walk(path, onerror=on_error)
+        for item in (Path(folder, name) for name in folders + files)
+        if not plan_skips(item.relative_to(path))
+    ]
+    dead_links = sorted(item for _relative, item in entries if item.is_symlink() and not item.exists())
+    if dead_links:
+        raise SystemExit(
+            "The plan cannot read through a link that leads to nothing:\n"
+            + "\n".join(
+                f"  {item}: its target is missing, or it loops; remove it or point it at a file"
+                for item in dead_links
+            )
+        )
+    return entries
+
+
+def collect_module_files(path: Path, on_error: Callable[[OSError], None] | None = None) -> dict[str, Path]:
+    """The files of a module that the plan compares, the import copies and Git must hold."""
+    return {rel: item for rel, item in module_entries(path, on_error) if not item.is_dir()}
+
+
+def module_links(module: Path) -> list[Path]:
+    """Every symbolic link of a module that the plan would read, the module's own path included."""
+    return [
+        item
+        for item in [module, *module.rglob("*")]
+        if item.is_symlink() and not plan_skips(item.relative_to(module))
+    ]
+
+
+def ensure_no_links_in_enterprise_modules(download_src: Path, community_names: set[str]) -> None:
+    """Stop on every symbolic link in an Enterprise module of the bundle, the dry run included.
+
+    Git would store a link as a link, not as the content it points to, and a link in vendor input can
+    point anywhere. A hard link is content to Git, so it does not stop.
+    """
+    links = sorted(
+        item.relative_to(download_src).as_posix()
+        for root in addon_roots(download_src)
+        for module in module_dirs(root)
+        if module.name not in community_names
+        for item in module_links(module)
+    )
+    if links:
+        raise SystemExit(
+            "The import stops on links in the bundle's Enterprise modules: Git would store each one as a link, "
+            "not as its content, and a link can point anywhere. Odoo's bundles hold none, so check where this "
+            "one comes from:\n" + "\n".join(f"  {link}" for link in links)
+        )
+
+
+@dataclass(frozen=True)
+class Mirror:
+    """What the plan and the import read of the mirror: where it sits in its repository, what HEAD stores."""
+
+    path: Path
+    prefix: str  # its path in the repository, with a trailing "/"; "" at the top level
+    head: str | None  # None on an unborn branch, before the first import into an empty mirror
+    entries: TreeEntries  # every path HEAD stores below it, relative to it
+
+
+def tree_entries(path: Path, tree_ish: str, *, failure: str) -> TreeEntries:
+    """Every path a commit stores below the mirror's, relative to it, with its mode and its object."""
+    listing = git_output(path, "ls-tree", "-r", "-z", tree_ish, failure=failure)
+    # Each record is `<mode> <type> <object>\t<path>`.
+    records = [record.split("\t", 1) for record in listing.decode("utf-8", "surrogateescape").split("\0")[:-1]]
+    return {record_path: (info.split(" ")[0], info.split(" ")[2]) for info, record_path in records}
+
+
+def read_mirror(current_src: Path) -> Mirror:
+    toplevel = subprocess.run(
+        git_command(current_src, "rev-parse", "--show-toplevel"), capture_output=True, text=True, check=False
+    )
+    if toplevel.returncode != 0:
+        raise SystemExit(
+            f"--current-src must be inside a Git worktree, since the plan reads what its HEAD stores: {current_src}\n"
+            f"`git rev-parse` failed:\n{toplevel.stderr.strip()}"
+        )
+    relative = current_src.relative_to(Path(toplevel.stdout.removesuffix("\n")).resolve()).as_posix()
+    prefix = "" if relative == "." else f"{relative}/"
+    head_check = subprocess.run(
+        git_command(current_src, "rev-parse", "-q", "--verify", "HEAD^{commit}"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if head_check.returncode == 0:
+        head = head_check.stdout.strip()
+    elif head_check.returncode == 1:
+        head = None
+    else:
+        raise SystemExit(f"{READING_HEAD}: `git rev-parse` failed:\n{head_check.stderr.strip()}")
+    entries = tree_entries(current_src, head, failure=READING_HEAD) if head is not None else {}
+    if "./" in entries:  # what `git ls-tree` gives from inside a submodule with nothing checked out
+        raise SystemExit(
+            f"--current-src is a submodule that is not checked out: {current_src}\n"
+            "Run `git submodule update --init` in its repository, then rerun."
+        )
+    return Mirror(path=current_src, prefix=prefix, head=head, entries=entries)
+
+
+def head_module_paths(mirror: Mirror) -> dict[str, str]:
+    """Each module HEAD stores, by name, with its path: a folder in an addon root holding a manifest.
+
+    The addon roots are those collect_modules reads on disk: odoo/addons, addons and the top level.
+    """
+    # A manifest at the top level makes no module: the mirror itself is none.
+    paths = sorted(
+        {
+            posixpath.dirname(path)
+            for path in mirror.entries
+            if posixpath.basename(path) in MANIFEST_NAMES
+            and posixpath.dirname(path) != ""
+            and posixpath.dirname(posixpath.dirname(path)) in ADDON_ROOTS
+        }
+    )
+    by_name: dict[str, list[str]] = {}
+    for path in paths:
+        by_name.setdefault(posixpath.basename(path), []).append(path)
+    duplicates = {name: found for name, found in by_name.items() if len(found) > 1}
+    if duplicates:
+        details = "\n".join(
+            f"  {name}: {', '.join(str(mirror.path / path) for path in found)}"
+            for name, found in sorted(duplicates.items())
+        )
+        raise SystemExit(f"Duplicate module names found in {mirror.path}:\n{details}")
+    return {name: found[0] for name, found in by_name.items()}
+
+
+def stream_blobs(path: Path, object_ids: list[str]) -> Iterator[bytes]:
+    """Each object's bytes, in the order given, from one `git cat-file --batch` that never holds them all."""
+    with tempfile.TemporaryFile() as requests:
+        requests.write("".join(f"{object_id}\n" for object_id in object_ids).encode("ascii"))
+        requests.seek(0)
+        with subprocess.Popen(git_command(path, "cat-file", "--batch"), stdin=requests, stdout=subprocess.PIPE) as batch:
+            for object_id in object_ids:
+                # Each object comes as `<object> <type> <size>\n<bytes>\n`, a missing one as `<object> missing\n`.
+                header = batch.stdout.readline().decode("ascii").split()
+                if len(header) != 3:
+                    raise SystemExit(f"{READING_HEAD}: `git cat-file` gave no object {object_id}: {' '.join(header)}")
+                data = batch.stdout.read(int(header[2]) + 1)
+                if len(data) != int(header[2]) + 1:
+                    raise SystemExit(f"{READING_HEAD}: `git cat-file` cut short the object {object_id}")
+                yield data[:-1]
+
+
+def head_module_entries(mirror: Mirror, module_paths: dict[str, str]) -> dict[str, TreeEntries]:
+    """The tree entries the plan compares: what HEAD stores below each module, relative to it."""
+    grouped = group_under(mirror.entries, set(module_paths.values()))
+    return {
+        name: {entry_path[len(path) + 1:]: entry for entry_path, entry in grouped[path].items()}
+        for name, path in module_paths.items()
+    }
+
+
+def head_modules(mirror: Mirror, module_paths: dict[str, str], entries: dict[str, TreeEntries]) -> dict[str, ModuleInfo]:
+    """HEAD's modules as the plan reports them.
+
+    The digest is that of HEAD's bytes, computed as sha256_tree computes it on disk; the license is the
+    one HEAD's manifest declares.
+    """
+    files = [
+        (name, relative, object_id)
+        for name in sorted(entries)
+        for relative, (mode, object_id) in sorted(entries[name].items())
+        if mode != GITLINK_MODE
+    ]
+    digests = {name: hashlib.sha256() for name in entries}
+    # As module_manifest_path does on disk: __manifest__.py first, then __openerp__.py.
+    manifests = {name: next(item for item in MANIFEST_NAMES if item in entries[name]) for name in entries}
+    licenses: dict[str, str | None] = dict.fromkeys(entries)
+    for (name, relative, _object_id), data in zip(
+        files, stream_blobs(mirror.path, [object_id for _name, _relative, object_id in files]), strict=True
+    ):
+        digests[name].update(relative.encode("utf-8", "surrogateescape") + b"\0" + data + b"\0")
+        if relative == manifests[name]:
+            licenses[name] = license_in_manifest_bytes(data)
+    return {
+        name: ModuleInfo(
+            name=name,
+            path=mirror.path / path,
+            root=mirror.path / posixpath.dirname(path),
+            digest=digests[name].hexdigest(),
+            license=licenses[name],
+        )
+        for name, path in module_paths.items()
+    }
+
+
+def c_quoted(path: Path | str) -> bytes:
+    """A path or a pattern in Git's C-style quotes, which Git unquotes back to the same bytes."""
+    return (
+        b'"'
+        + b"".join(
+            bytes([byte]) if 0x20 <= byte < 0x7F and byte not in b'"\\' else b"\\%03o" % byte
+            for byte in os.fsencode(path)
+        )
+        + b'"'
+    )
+
+
+def file_mode(item: Path) -> str:
+    """The mode Git records for a file: 100755 when its owner may execute it, else 100644."""
+    return "100755" if item.stat().st_mode & stat.S_IXUSR else "100644"
+
+
+def bundle_entries(path: Path, modules: list[ModuleInfo], *, write: bool, failure: str) -> dict[str, TreeEntries]:
+    """Each module's files as the tree entries Git would store: the mode and the blob id of the exact bytes.
+
+    One `git hash-object --no-filters --stdin-paths` hashes them all, and stores them with `write`.
+    """
+    files = [
+        (module.name, relative, item)
+        for module in modules
+        for relative, item in sorted(collect_module_files(module.path, stop_on_an_unreadable_folder).items())
+    ]
+    blobs = git_output(
+        path,
+        "hash-object",
+        *(("-w",) if write else ()),
+        "--no-filters",
+        "--stdin-paths",
+        stdin=b"".join(c_quoted(item) + b"\n" for _name, _relative, item in files),
+        failure=failure,
+    ).decode("ascii").split()
+    entries: dict[str, TreeEntries] = {module.name: {} for module in modules}
+    for (name, relative, item), blob in zip(files, blobs, strict=True):
+        entries[name][relative] = (file_mode(item), blob)
+    return entries
+
+
+def write_blobs(mirror: Mirror, modules: list[ModuleInfo], planned: dict[str, TreeEntries]) -> None:
+    """Store the planned modules' files as blobs; stop when one changed since the plan read it."""
+    written = bundle_entries(mirror.path, modules, write=True, failure=BEFORE_THE_MOVE)
+    changed = sorted(name for name, entries in written.items() if entries != planned[name])
+    if changed:
+        raise SystemExit(
+            f"{BEFORE_THE_MOVE}: the bundle's files of {', '.join(changed)} changed since the plan read them; rerun."
+        )
+
+
+def empty_tree(path: Path) -> str:
+    """The empty tree's id in the mirror's object format: the old state of an unborn branch."""
+    return git_output(
+        path, "hash-object", "-t", "tree", "--stdin", stdin=b"", failure=BEFORE_THE_MOVE
+    ).decode("ascii").strip()
 
 
 def build_drift_file_details(download_module: ModuleInfo, community_module: ModuleInfo) -> list[dict[str, Any]]:
@@ -525,19 +843,29 @@ def safe_relative_to(destination: Path, member_name: str) -> None:
         raise SystemExit(f"Unsafe source bundle member path: {member_name!r}") from exc
 
 
+def refuse_links(members: list[str]) -> None:
+    """Stop on the links of a source bundle, each named: one can point anywhere, and Odoo's bundles hold none."""
+    if members:
+        raise SystemExit("Refusing source bundle link members:\n" + "\n".join(f"  {name}" for name in members))
+
+
 def extract_source_bundle(source_bundle_path: Path, destination: Path) -> Path:
     if zipfile.is_zipfile(source_bundle_path):
         with zipfile.ZipFile(source_bundle_path) as bundle:
+            # A member's Unix mode is in the upper half of its attributes; a ZIP made elsewhere has none.
+            refuse_links([item.filename for item in bundle.infolist() if stat.S_ISLNK(item.external_attr >> 16)])
             for member in bundle.infolist():
                 safe_relative_to(destination, member.filename)
-            bundle.extractall(destination)
+                extracted = Path(bundle.extract(member, destination))
+                # ZipFile restores no modes, and Git stores the owner's execute bit.
+                if extracted.is_file() and (member.external_attr >> 16) & stat.S_IXUSR:
+                    extracted.chmod(0o755)
         return source_root(destination)
 
     if tarfile.is_tarfile(source_bundle_path):
         with tarfile.open(source_bundle_path) as bundle:
+            refuse_links([item.name for item in bundle.getmembers() if item.issym() or item.islnk()])
             for member in bundle.getmembers():
-                if member.issym() or member.islnk():
-                    raise SystemExit(f"Refusing source bundle link member: {member.name!r}")
                 safe_relative_to(destination, member.name)
             extract_tar_members(bundle, destination)
         return source_root(destination)
@@ -659,63 +987,6 @@ def replace_or_insert_source_bundle_block(readme_text: str, identity: dict[str, 
     return readme_text.rstrip() + "\n\n" + block + "\n"
 
 
-def update_source_bundle_readme(current_src: Path, identity: dict[str, Any]) -> dict[str, Any] | None:
-    readme_path = current_src / "README.md"
-    existing = readme_path.read_text(encoding="utf-8") if readme_path.exists() else "# Odoo Enterprise Source\n"
-    updated = replace_or_insert_source_bundle_block(existing, identity)
-    if updated == existing:
-        return None
-
-    readme_path.write_text(updated.rstrip() + "\n", encoding="utf-8")
-    sha = commit_path(
-        current_src,
-        Path("README.md"),
-        "[DOC] README: update source bundle identity",
-        "\n".join(
-            [
-                "Update the source bundle identity recorded for the private",
-                "Odoo Enterprise source mirror.",
-                "",
-                f"Odoo file: {identity['odoo_file']}",
-                f"Date: {identity['date']}",
-                f"Size: {identity['size']} bytes",
-                f"SHA-256: {identity['sha256']}",
-            ]
-        ),
-    )
-    return {
-        "path": "README.md",
-        "commit": sha,
-        "odoo_file": identity["odoo_file"],
-    }
-
-
-def ensure_inside(root: Path, path: Path) -> None:
-    try:
-        path.resolve().relative_to(root.resolve())
-    except ValueError as exc:
-        raise SystemExit(f"Refusing to write outside current source: {path}") from exc
-
-
-def replace_module_tree(source: Path, target: Path, current_src: Path) -> None:
-    ensure_inside(current_src, target)
-    if target.exists():
-        if not target.is_dir():
-            raise SystemExit(f"Refusing to replace non-directory module path: {target}")
-        shutil.rmtree(target)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(source, target)
-
-
-def remove_module_tree(target: Path, current_src: Path) -> None:
-    ensure_inside(current_src, target)
-    if not target.exists():
-        return
-    if not target.is_dir():
-        raise SystemExit(f"Refusing to remove non-directory module path: {target}")
-    shutil.rmtree(target)
-
-
 def module_relative_path(module: ModuleInfo, source: Path) -> str:
     try:
         return module.path.relative_to(source).as_posix()
@@ -730,13 +1001,20 @@ def build_import_plan(
     enterprise_names: list[str],
     download_root_path: Path,
     current_root_path: Path | None,
+    download_entries: dict[str, TreeEntries],
+    current_entries: dict[str, TreeEntries],
 ) -> dict[str, Any]:
+    """The plan: what the import adds, updates, removes and leaves, comparing Git tree entries.
+
+    A module is unchanged when the bundle's files, as Git would store them (path, mode, blob of the exact
+    bytes), are the entries HEAD stores below the module's path.
+    """
     download_names = set(enterprise_names)
     current_names = set(current_modules)
+    common = download_names & current_names
     add = sorted(download_names - current_names)
-    common = sorted(download_names & current_names)
-    update = sorted(name for name in common if download_modules[name].digest != current_modules[name].digest)
-    unchanged = sorted(name for name in common if download_modules[name].digest == current_modules[name].digest)
+    update = sorted(name for name in common if download_entries[name] != current_entries[name])
+    unchanged = sorted(common - set(update))
     remove = sorted(current_names - download_names)
 
     action_details: dict[str, dict[str, Any]] = {}
@@ -1038,21 +1316,431 @@ def commit_body_for(report: dict[str, Any], detail: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def commit_path(current_src: Path, relative_path: Path, message: str, body: str) -> str:
-    run_git(current_src, "add", "-A", "--", relative_path.as_posix())
-    run_git(current_src, "commit", "-q", "-m", message, "-m", body)
-    return run_git(current_src, "rev-parse", "HEAD", capture=True)
+def is_within(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(f"{folder}/")
+
+
+def group_under(entries: TreeEntries, folders: set[str]) -> dict[str, TreeEntries]:
+    """The entries at or below each folder, keyed by their full paths, in one pass over the entries."""
+    depths = sorted({folder.count("/") + 1 for folder in folders})
+    grouped: dict[str, TreeEntries] = {folder: {} for folder in folders}
+    for path, entry in entries.items():
+        parts = path.split("/")
+        for folder in ("/".join(parts[:depth]) for depth in depths if depth <= len(parts)):
+            if folder in grouped:
+                grouped[folder][path] = entry
+    return grouped
+
+
+def under_any(path: str, folders: set[str]) -> bool:
+    """Whether a path is one of the folders or lies below one of them."""
+    parts = path.split("/")
+    depths = {folder.count("/") + 1 for folder in folders}
+    return any("/".join(parts[:depth]) in folders for depth in depths if depth <= len(parts))
+
+
+def hides_modules(mirror: Mirror, path: str) -> bool:
+    """Whether the plan cannot see modules behind a submodule or a link that HEAD stores at the path.
+
+    Those modules lie outside what HEAD stores. They are there at an addon root or a folder above one, and
+    at a module's place in odoo/addons or addons, where a link to anything else hides none. At the top
+    level, a link at a planned module's path is replaced like any other entry.
+    """
+    mode, _object = mirror.entries[path]
+    roots = [root for root in ADDON_ROOTS if root != ""]
+    return any(is_within(root, path) for root in roots) or (
+        posixpath.dirname(path) in roots and (mode == GITLINK_MODE or is_module_dir(mirror.path / path))
+    )
+
+
+def ensure_no_submodule_or_link_where_modules_live(mirror: Mirror, planned_paths: list[str]) -> None:
+    """Stop before any object is written on a submodule or a link the import can neither replace nor read through.
+
+    A submodule at or inside a planned path cannot be replaced by a folder of files; a submodule or a link
+    where modules live would hide modules from the plan.
+    """
+    blocking = sorted(
+        path
+        for path, (mode, _object) in mirror.entries.items()
+        if (mode == GITLINK_MODE and any(is_within(path, planned) for planned in planned_paths))
+        or (mode in (GITLINK_MODE, LINK_MODE) and hides_modules(mirror, path))
+    )
+    if blocking:
+        raise SystemExit(
+            "--apply stopped before writing anything: Git holds a submodule or a link where the import replaces "
+            "or reads modules, and it can neither replace a submodule nor read modules through a link:\n"
+            + "\n".join(f"  {path}" for path in blocking)
+            + "\nReplace each with a plain folder or remove it, then rerun."
+        )
+
+
+def ensure_readme_is_a_file(mirror: Mirror) -> None:
+    """Stop before any object is written when README.md, which records the bundle's identity, is no plain file."""
+    if README in mirror.entries:
+        mode, _object = mirror.entries[README]
+        kind = {LINK_MODE: "a link", GITLINK_MODE: "a submodule"}.get(mode)  # None: a plain file
+    else:
+        kind = "a folder" if any(path.startswith(f"{README}/") for path in mirror.entries) else None  # None: absent
+    if kind is not None:
+        raise SystemExit(
+            f"--apply stopped before writing anything: README.md is {kind} in Git, and the import records the "
+            "source bundle's identity in it as a plain file; make it one, then rerun."
+        )
+
+
+def readme_with_identity(mirror: Mirror, identity: dict[str, Any]) -> bytes | None:
+    """README.md as HEAD stores it, with the source bundle's identity block; None when it already holds it."""
+    entry = mirror.entries.get(README)
+    # A README with CRLF line endings records the same identity, and becomes LF only when that changes.
+    existing = (
+        git_output(mirror.path, "cat-file", "blob", entry[1], failure=BEFORE_THE_MOVE)
+        .decode("utf-8")
+        .replace("\r\n", "\n")
+        if entry is not None
+        else "# Odoo Enterprise Source\n"
+    )
+    updated = replace_or_insert_source_bundle_block(existing, identity)
+    return (updated.rstrip() + "\n").encode("utf-8") if updated != existing else None
+
+
+def readme_body(identity: dict[str, Any]) -> str:
+    return "\n".join(
+        [
+            "Update the source bundle identity recorded for the private",
+            "Odoo Enterprise source mirror.",
+            "",
+            f"Odoo file: {identity['odoo_file']}",
+            f"Date: {identity['date']}",
+            f"Size: {identity['size']} bytes",
+            f"SHA-256: {identity['sha256']}",
+        ]
+    )
+
+
+@dataclass(frozen=True)
+class BuiltImport:
+    """The commits the import built on top of HEAD, before the branch moves."""
+
+    commits: list[dict[str, Any]]
+    readme_commit: dict[str, Any] | None
+    tip: str | None  # the last commit built; HEAD's (None on an unborn branch) when it built none
+
+
+@contextmanager
+def temporary_index() -> Iterator[dict[str, str]]:
+    """The environment in which Git commands use an index of their own, empty at first and deleted at the end.
+
+    That index is never split: under the operator's core.splitIndex, Git would leave its shared file in the
+    repository. The setting follows those the operator's environment gives Git, so it is the one that holds.
+    """
+    given = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
+    with tempfile.TemporaryDirectory(prefix="odoo-enterprise-import-index-") as folder:
+        yield {
+            **os.environ,
+            "GIT_INDEX_FILE": str(Path(folder) / "index"),
+            "GIT_CONFIG_COUNT": str(given + 1),
+            f"GIT_CONFIG_KEY_{given}": "core.splitIndex",
+            f"GIT_CONFIG_VALUE_{given}": "false",
+        }
+
+
+def update_temporary_index(mirror: Mirror, env: dict[str, str], records: list[str], *, failure: str) -> None:
+    """Apply `git update-index --index-info` records, each `<mode> <object>\\t<path>`, to the temporary index."""
+    git_output(
+        mirror.path,
+        "update-index",
+        "-z",
+        "--index-info",
+        stdin="".join(f"{record}\0" for record in records).encode("utf-8", "surrogateescape"),
+        env=env,
+        failure=failure,
+    )
+
+
+def commit_temporary_index(mirror: Mirror, env: dict[str, str], parent: str | None, message: str, body: str) -> str:
+    """Commit the temporary index's tree on top of parent and return the commit; `git commit-tree` signs none."""
+    tree = git_output(mirror.path, "write-tree", env=env, failure=BEFORE_THE_MOVE).decode("ascii").strip()
+    return git_output(
+        mirror.path,
+        "commit-tree",
+        tree,
+        *(("-p", parent) if parent is not None else ()),
+        "-m",
+        message,
+        "-m",
+        body,
+        failure=BEFORE_THE_MOVE,
+    ).decode("ascii").strip()
+
+
+def build_commits(
+    *,
+    mirror: Mirror,
+    report: dict[str, Any],
+    targets: dict[str, str],
+    download_entries: dict[str, TreeEntries],
+    null_object: str,
+) -> BuiltImport:
+    """One commit per planned module, in today's order, then the README identity, in a temporary index.
+
+    Nothing the branch, the index or the worktree holds changes: the commits are objects only.
+    """
+    actions = report["import_plan"]["actions"]
+    import_date = datetime.now(timezone.utc).date().isoformat()
+    in_targets = group_under(mirror.entries, set(targets.values()))
+    commits: list[dict[str, Any]] = []
+    readme_commit = None
+    with temporary_index() as env:
+        if mirror.head is not None:
+            git_output(mirror.path, "read-tree", mirror.head, env=env, failure=BEFORE_THE_MOVE)
+        tip = mirror.head
+        for action in ACTION_ORDER:
+            for module_name in actions[action]:
+                target = targets[module_name]
+                files = sorted(download_entries[module_name].items()) if action != "remove" else []
+                # HEAD's entries at and below the module's path go first, so a link or a file there
+                # can give way to the module's folder.
+                update_temporary_index(
+                    mirror,
+                    env,
+                    [f"0 {null_object}\t{mirror.prefix}{path}" for path in sorted(in_targets[target])]
+                    + [f"{mode} {blob}\t{mirror.prefix}{target}/{relative}" for relative, (mode, blob) in files],
+                    failure=BEFORE_THE_MOVE,
+                )
+                tip = commit_temporary_index(
+                    mirror,
+                    env,
+                    tip,
+                    commit_message_for(action, module_name, import_date),
+                    commit_body_for(report, report["import_plan"]["action_details"][module_name]),
+                )
+                commits.append({"module": module_name, "action": action, "commit": tip, "path": target})
+        identity = report["source_bundle_identity"]
+        readme = readme_with_identity(mirror, identity) if identity is not None else None
+        if readme is not None:
+            blob = git_output(
+                mirror.path, "hash-object", "-w", "--no-filters", "--stdin", stdin=readme, failure=BEFORE_THE_MOVE
+            ).decode("ascii").strip()
+            mode = mirror.entries[README][0] if README in mirror.entries else "100644"
+            update_temporary_index(mirror, env, [f"{mode} {blob}\t{mirror.prefix}{README}"], failure=BEFORE_THE_MOVE)
+            tip = commit_temporary_index(
+                mirror, env, tip, "[DOC] README: update source bundle identity", readme_body(identity)
+            )
+            readme_commit = {"path": README, "commit": tip, "odoo_file": identity["odoo_file"]}
+    return BuiltImport(commits=commits, readme_commit=readme_commit, tip=tip)
+
+
+def ensure_tip_matches_plan(
+    *,
+    mirror: Mirror,
+    old_tree: str,
+    built: BuiltImport,
+    actions: dict[str, list[str]],
+    targets: dict[str, str],
+    download_entries: dict[str, TreeEntries],
+) -> None:
+    """Stop with nothing changed unless the commits built hold the plan, and only the plan."""
+    stored = group_under(tree_entries(mirror.path, built.tip, failure=BEFORE_THE_MOVE), set(targets.values()))
+    expected = {
+        module_name: {
+            f"{targets[module_name]}/{relative}": entry for relative, entry in download_entries[module_name].items()
+        }
+        for module_name in actions["add"] + actions["update"]
+    } | {module_name: {} for module_name in actions["remove"]}
+    wrong = sorted(module_name for module_name, target in targets.items() if stored[target] != expected[module_name])
+    if wrong:
+        raise SystemExit(
+            f"{BEFORE_THE_MOVE}: the commits it built do not hold the bundle's files of {', '.join(wrong)}. "
+            "This is a fault of the tool: please report it."
+        )
+    changed = git_output(
+        mirror.path, "diff-tree", "-r", "--name-only", "-z", old_tree, built.tip, failure=BEFORE_THE_MOVE
+    ).decode("utf-8", "surrogateescape").split("\0")[:-1]
+    allowed = {f"{mirror.prefix}{path}" for path in [*targets.values(), README]}
+    outside = sorted(path for path in changed if not under_any(path, allowed))
+    if outside:
+        raise SystemExit(
+            f"{BEFORE_THE_MOVE}: the commits it built change paths outside the planned modules and README.md: "
+            f"{', '.join(outside)}. This is a fault of the tool: please report it."
+        )
+
+
+def ensure_nothing_ignored_in_the_way(*, mirror: Mirror, tip: str) -> None:
+    """Stop with nothing changed on an ignored file where the import adds a path.
+
+    Git's own dry run refuses any other untracked file there, but takes an ignored one as expendable and
+    overwrites it; the operator's file would be lost. It is in the way at an added path, above one (a file
+    where the import needs a folder) or below one (inside a folder the import turns into a file).
+    """
+    added = {path for path in tree_entries(mirror.path, tip, failure=BEFORE_THE_MOVE) if path not in mirror.entries}
+    above_added = {parent.as_posix() for path in added for parent in PurePosixPath(path).parents}
+    ignored = git_output(
+        mirror.path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", failure=BEFORE_THE_MOVE
+    ).decode("utf-8", "surrogateescape").split("\0")[:-1]
+    # Git lists an ignored clone as a folder, with a trailing "/".
+    in_the_way = [item for item in ignored if item.rstrip("/") in above_added or under_any(item, added)]
+    if in_the_way:
+        raise SystemExit(
+            f"{BEFORE_THE_MOVE}: files Git does not track, which the mirror's ignore rules hide, lie where the "
+            "import writes, and Git would overwrite them:\n"
+            + "\n".join(f"  {path}" for path in in_the_way)
+            + "\nMove them out of the mirror, then rerun."
+        )
+
+
+def ensure_git_can_update_the_worktree(*, mirror: Mirror, old_tree: str, tip: str) -> None:
+    """Stop with nothing changed when Git's own dry run of the worktree update refuses it."""
+    # The dry run takes a file as changed when the index holds another timestamp for it.
+    git_output(mirror.path, "update-index", "-q", "--refresh", failure=BEFORE_THE_MOVE)
+    dry_run = subprocess.run(
+        git_command(mirror.path, "read-tree", "-m", "-u", "-n", old_tree, tip),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if dry_run.returncode != 0:
+        raise SystemExit(
+            f"{BEFORE_THE_MOVE}: Git would not update the worktree to the import:\n{dry_run.stderr.strip()}\n"
+            "Commit, move or discard those files' changes, clearing any assume-unchanged or skip-worktree flag "
+            "first, then rerun."
+        )
+
+
+def move_branch(*, mirror: Mirror, tip: str) -> None:
+    """Move the branch to the tip once, unless it moved since the plan read HEAD."""
+    # The old value makes Git refuse when the branch moved since the plan read HEAD; "" when unborn.
+    old_value = mirror.head if mirror.head is not None else ""
+    moved = subprocess.run(
+        git_command(mirror.path, "update-ref", "-m", MOVE_REASON, "HEAD", tip, old_value),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if moved.returncode != 0:
+        raise SystemExit(
+            f"{BEFORE_THE_MOVE}: Git did not move the branch:\n{moved.stderr.strip()}\n"
+            "If the branch moved while the import ran, rerun to import over its new head."
+        )
+
+
+def update_worktree(*, mirror: Mirror, old_tree: str, tip: str) -> None:
+    """Bring the index and the worktree to the tip; a failure names the command that finishes it."""
+    try:
+        run_git(mirror.path, "read-tree", "-m", "-u", old_tree, tip)
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(
+            "The branch holds the import, but Git stopped before it had updated the worktree, for the reason above. "
+            f"Once that is solved, run `{stash_command(mirror.path)}` to finish; whatever differs stays in a stash."
+        ) from exc
+
+
+def kept_out_of_the_worktree(mirror: Mirror) -> set[str]:
+    """The paths the mirror's index keeps out of the worktree (skip-worktree, as a sparse checkout does)."""
+    listing = git_output(mirror.path, "ls-files", "-t", "-z", failure=AFTER_THE_MOVE)
+    # Each record is `<tag> <path>`, the path relative to the mirror; the tag S marks skip-worktree.
+    records = listing.decode("utf-8", "surrogateescape").split("\0")[:-1]
+    return {record[2:] for record in records if record.startswith("S ")}
+
+
+def holds_as_stored(root: Path, path: str, mode: str) -> bool:
+    """Whether the worktree holds the path as Git checks out its mode, below real folders, not through a link."""
+    item = root / path
+    through_a_link = any(os.path.islink(root / folder) for folder in PurePosixPath(path).parents[:-1])
+    return not through_a_link and os.path.lexists(item) and CHECKED_OUT_KINDS[mode](item.lstat().st_mode)
+
+
+def ensure_worktree_holds_the_tip(*, mirror: Mirror, tip: str) -> None:
+    """Stop when the worktree does not hold a path the import changed as the tip has it.
+
+    Git only warns when it cannot delete a file, and goes on. A path the import removed must be gone, unless the
+    tip has a folder there; a path it added or updated must be there, unless a sparse checkout keeps it out.
+    """
+    stored = tree_entries(mirror.path, tip, failure=AFTER_THE_MOVE)
+    changed = {path for path in mirror.entries.keys() | stored.keys() if mirror.entries.get(path) != stored.get(path)}
+    tip_folders = {folder.as_posix() for path in stored for folder in PurePosixPath(path).parents}
+    removed = changed - stored.keys() - tip_folders
+    written = (changed & stored.keys()) - kept_out_of_the_worktree(mirror)
+    wrong = sorted(
+        [path for path in removed if os.path.lexists(mirror.path / path)]
+        + [path for path in written if not holds_as_stored(mirror.path, path, stored[path][0])]
+    )
+    if wrong:
+        raise SystemExit(
+            "The branch holds the import, but the worktree does not hold these paths as the import does, since Git "
+            "could not delete or write them (its own words are above):\n"
+            + "\n".join(f"  {path}" for path in wrong)
+            + f"\nOnce Git can, run `{stash_command(mirror.path)}` to finish; whatever differs stays in a stash."
+        )
+
+
+def files_git_reads_as_modified(*, mirror: Mirror, tip: str, paths: set[str]) -> list[str]:
+    """The files under the paths that Git, through the mirror's own attributes and filters, reads as modified.
+
+    An index of its own holds each one with its blob and no stat data, so Git compares its content as status
+    would (honoring «CRLF already in the index»). The mirror's own index keeps its flags and its timestamps,
+    and a file that a sparse checkout leaves out of the worktree is absent, not modified.
+    """
+    stored = tree_entries(mirror.path, tip, failure=AFTER_THE_MOVE)
+    with temporary_index() as env:
+        update_temporary_index(
+            mirror,
+            env,
+            [f"{mode} {blob}\t{mirror.prefix}{path}" for path, (mode, blob) in stored.items() if under_any(path, paths)],
+            failure=AFTER_THE_MOVE,
+        )
+        git_output(mirror.path, "update-index", "-q", "--refresh", env=env, failure=AFTER_THE_MOVE)
+        modified = git_output(
+            mirror.path,
+            "diff-files",
+            "--relative",
+            "--name-only",
+            "--diff-filter=M",
+            "-z",
+            env=env,
+            failure=AFTER_THE_MOVE,
+        )
+    return modified.decode("utf-8", "surrogateescape").split("\0")[:-1]
+
+
+def attributes_line(mirror: Mirror) -> str:
+    """The attributes line that stops Git converting the mirror's files, and no other file of its repository."""
+    pattern = c_quoted(f"/{glob.escape(mirror.prefix)}**").decode("ascii")
+    return f"{pattern} -text -filter -ident -working-tree-encoding"
+
+
+def attributes_file(mirror: Mirror) -> Path:
+    """The repository's own attributes file, where that line goes."""
+    relative = git_output(mirror.path, "rev-parse", "--git-path", "info/attributes", failure=AFTER_THE_MOVE)
+    return Path(os.path.normpath(mirror.path / relative.decode("utf-8", "surrogateescape").removesuffix("\n")))
+
+
+def conversion_warning(mirror: Mirror, tip: str, paths: set[str]) -> str | None:
+    """The warning on the files under the paths that the mirror's own attributes or filters convert, if any."""
+    modified = files_git_reads_as_modified(mirror=mirror, tip=tip, paths=paths)
+    return (
+        "WARNING: the repository holds the imported bytes, but the mirror's own attributes or filters convert these "
+        f"files, so Git reads them as modified when it compares their content: {', '.join(modified)}. An import refuses "
+        f"to start while Git reads them so; to stop the conversion, add the line `{attributes_line(mirror)}` at the end "
+        f"of {attributes_file(mirror)}, then run `{stash_command(mirror.path)}` to write them as stored."
+        if modified
+        else None
+    )
 
 
 def apply_import_plan(
     *,
     args: argparse.Namespace,
     report: dict[str, Any],
-    download_modules: dict[str, ModuleInfo],
     current_modules: dict[str, ModuleInfo],
-    current_src: Path,
-) -> dict[str, Any]:
-    if not args.current_src:
+    mirror: Mirror | None,
+    download_modules: dict[str, ModuleInfo],
+    download_entries: dict[str, TreeEntries],
+) -> str | None:
+    """Import the plan with one move of the branch; return the warning on files Git reads as modified, if any.
+
+    All or nothing: every step before the move writes objects only, which nothing points to when it stops.
+    """
+    if mirror is None:
         raise SystemExit("--apply requires --current-src")
     if report["import_plan"]["actions"]["remove"] and not args.apply_removals:
         removals = ", ".join(report["import_plan"]["actions"]["remove"])
@@ -1061,49 +1749,57 @@ def apply_import_plan(
             f"Rerun with --apply-removals to remove: {removals}"
         )
 
-    ensure_clean_git_worktree(current_src)
-    applied: list[dict[str, Any]] = []
-    import_date = datetime.now(timezone.utc).date().isoformat()
-    action_order = ("add", "update", "remove")
-
-    for action in action_order:
-        for module_name in report["import_plan"]["actions"][action]:
-            detail = report["import_plan"]["action_details"][module_name]
-            if action in {"add", "update"}:
-                download_module = download_modules[module_name]
-                target = current_modules[module_name].path if module_name in current_modules else current_src / module_name
-                replace_module_tree(download_module.path, target, current_src)
-            else:
-                target = current_modules[module_name].path
-                remove_module_tree(target, current_src)
-
-            relative_target = target.relative_to(current_src)
-            sha = commit_path(
-                current_src,
-                relative_target,
-                commit_message_for(action, module_name, import_date),
-                commit_body_for(report, detail),
-            )
-            applied.append(
-                {
-                    "module": module_name,
-                    "action": action,
-                    "commit": sha,
-                    "path": relative_target.as_posix(),
-                }
-            )
-            current_modules = collect_modules(current_src)
-
-    report["apply_result"] = {
-        "commits": applied,
-    }
-    if report.get("source_bundle_identity"):
-        report["apply_result"]["readme_commit"] = update_source_bundle_readme(
-            current_src,
-            report["source_bundle_identity"],
+    ensure_clean_git_worktree(mirror.path)
+    actions = report["import_plan"]["actions"]
+    # Where each planned module is, or goes: a module the mirror lacks goes to its top level.
+    targets = {
+        module_name: (
+            module_relative_path(current_modules[module_name], mirror.path)
+            if module_name in current_modules
+            else module_name
         )
-    ensure_clean_git_worktree(current_src)
-    return report["apply_result"]
+        for action in ACTION_ORDER
+        for module_name in actions[action]
+    }
+    ensure_no_submodule_or_link_where_modules_live(mirror, list(targets.values()))
+    if report["source_bundle_identity"] is not None:
+        ensure_readme_is_a_file(mirror)
+    write_blobs(
+        mirror, [download_modules[module_name] for module_name in actions["add"] + actions["update"]], download_entries
+    )
+    old_tree = mirror.head if mirror.head is not None else empty_tree(mirror.path)
+    built = build_commits(
+        mirror=mirror,
+        report=report,
+        targets=targets,
+        download_entries=download_entries,
+        null_object="0" * len(old_tree),
+    )
+    report["apply_result"] = {"commits": built.commits}
+    if report["source_bundle_identity"] is not None:
+        report["apply_result"]["readme_commit"] = built.readme_commit
+    if built.tip == mirror.head:
+        warning = None  # nothing to import: no commit was built, and the branch stays
+    else:
+        ensure_tip_matches_plan(
+            mirror=mirror,
+            old_tree=old_tree,
+            built=built,
+            actions=actions,
+            targets=targets,
+            download_entries=download_entries,
+        )
+        ensure_nothing_ignored_in_the_way(mirror=mirror, tip=built.tip)
+        ensure_git_can_update_the_worktree(mirror=mirror, old_tree=old_tree, tip=built.tip)
+        # From the branch's move on, the worktree must follow it: an interrupt waits for the end of the import, in
+        # Git too, which inherits this.
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+        move_branch(mirror=mirror, tip=built.tip)
+        update_worktree(mirror=mirror, old_tree=old_tree, tip=built.tip)
+        ensure_worktree_holds_the_tip(mirror=mirror, tip=built.tip)
+        written = set(targets.values()) | ({README} if built.readme_commit is not None else set())
+        warning = conversion_warning(mirror, built.tip, written)
+    return warning
 
 
 def ensure_extract_destination(extract_to: Path) -> None:
@@ -1203,7 +1899,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--current-src",
         type=Path,
-        help="Current private/internal source root to compare against for an add/update/remove plan",
+        help=(
+            "A checkout of the private Enterprise Git mirror, or a folder in one: the add/update/remove plan "
+            "compares with what its HEAD stores"
+        ),
     )
     parser.add_argument(
         "--allow-community-head-mismatch",
@@ -1326,6 +2025,8 @@ def main() -> int:
             raise SystemExit(f"download source not found: {download_src}")
 
         community_modules = collect_modules(community_src)
+        if mode in ("dry-run", "apply"):
+            ensure_no_links_in_enterprise_modules(download_src, set(community_modules))
         download_modules = collect_modules(download_src)
         if not community_modules:
             raise SystemExit(f"No Community modules found in {community_src}")
@@ -1360,13 +2061,29 @@ def main() -> int:
         }
         for details in enterprise_details.values():
             details["effective_classification"] = "enterprise_by_community_difference"
-        current_modules = collect_modules(current_src) if current_src else {}
+        # The plan compares the bundle with what the mirror's HEAD stores, never with its worktree.
+        mirror = read_mirror(current_src) if current_src is not None else None
+        module_paths = head_module_paths(mirror) if mirror is not None else {}
+        current_entries = head_module_entries(mirror, module_paths) if mirror is not None else {}
+        current_modules = head_modules(mirror, module_paths, current_entries) if mirror is not None else {}
+        download_entries = (
+            bundle_entries(
+                mirror.path,
+                [download_modules[name] for name in enterprise_modules],
+                write=False,
+                failure="The plan could not hash the bundle's files",
+            )
+            if mirror is not None
+            else {}
+        )
         import_plan = build_import_plan(
             download_modules=download_modules,
             current_modules=current_modules,
             enterprise_names=enterprise_modules,
             download_root_path=download_src,
             current_root_path=current_src,
+            download_entries=download_entries,
+            current_entries=current_entries,
         )
         recommendations: list[str] = []
         if missing_community:
@@ -1430,6 +2147,7 @@ def main() -> int:
         }
         report["human_summary"] = build_human_summary(report)
 
+        worktree_warning = None
         if mode in ("apply", "extract"):
             if missing_community:
                 print(format_missing_community_error(report), file=sys.stderr)
@@ -1445,12 +2163,13 @@ def main() -> int:
                 )
                 return 4
             if mode == "apply":
-                apply_import_plan(
+                worktree_warning = apply_import_plan(
                     args=args,
                     report=report,
-                    download_modules=download_modules,
                     current_modules=current_modules,
-                    current_src=current_src,
+                    mirror=mirror,
+                    download_modules=download_modules,
+                    download_entries=download_entries,
                 )
             else:
                 report["extract_result"] = extract_enterprise_modules(
@@ -1486,6 +2205,8 @@ def main() -> int:
                 )
                 return 4
             print(f"WARNING: {message}", file=sys.stderr)
+        if worktree_warning is not None:
+            print(worktree_warning, file=sys.stderr)
         return 0
 
 
